@@ -22,6 +22,15 @@ from urllib.parse import quote
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
+_PCT_COLOR_STOPS = (
+    (18.0, (136, 140, 150)),  # Matches muted DIM label gray
+    (38.0, (184, 174, 142)),  # Soft warm sand
+    (58.0, (228, 186, 102)),  # Warm amber yellow
+    (75.0, (236, 136, 72)),   # Rich orange
+    (88.0, (230, 80, 66)),    # Vivid crimson
+    (100.0, (212, 42, 46)),   # Deep intense red
+)
+
 
 def visible_width(text):
     """Calculates terminal column display width ignoring ANSI SGR codes."""
@@ -47,6 +56,31 @@ def fmt_tok(n):
         s = "{:.1f}".format(n / 1000.0)
         return (s[:-2] if s.endswith(".0") else s) + "K"
     return str(n)
+
+
+def pct_ansi_style(pct, dim_code="\033[2m", bold_code="\033[1m"):
+    """Returns progressive ANSI style: identical DIM gray at low %, deepening to warm amber -> orange -> deep red."""
+    p = max(0.0, min(100.0, float(pct or 0.0)))
+    if os.environ.get("NO_COLOR"):
+        return bold_code if p >= 65.0 else dim_code
+    if p < 18.0:
+        return dim_code
+
+    rgb = _PCT_COLOR_STOPS[-1][1]
+    for i in range(len(_PCT_COLOR_STOPS) - 1):
+        p0, c0 = _PCT_COLOR_STOPS[i]
+        p1, c1 = _PCT_COLOR_STOPS[i + 1]
+        if p <= p1:
+            t = 0.0 if p1 == p0 else (p - p0) / (p1 - p0)
+            rgb = (
+                int(round(c0[0] + (c1[0] - c0[0]) * t)),
+                int(round(c0[1] + (c1[1] - c0[1]) * t)),
+                int(round(c0[2] + (c1[2] - c0[2]) * t)),
+            )
+            break
+
+    fg = "\033[38;2;{};{};{}m".format(rgb[0], rgb[1], rgb[2])
+    return (bold_code + fg) if p >= 55.0 else fg
 
 
 # ─── Minimal Protobuf Wire Decoder (Zero External Dependencies) ──────────────
@@ -358,10 +392,8 @@ def main():
     R = "\033[0m"
     B = "\033[1m"
     DIM = "\033[2m"
-    RED = "\033[31m"
     GREEN = "\033[32m"
     YELLOW = "\033[33m"
-    CYAN = "\033[36m"
 
     raw_cols = int(data.get("terminal_width") or 0)
     cols = raw_cols if raw_cols > 0 else 100
@@ -417,29 +449,21 @@ def main():
         effective_limit = server_limit or raw_win_size or 512000
 
     real_pct = (active_ctx * 100.0 / float(effective_limit)) if active_ctx > 0 else 0.0
-
-    if real_pct >= 85.0:
-        pct_color = RED
-    elif real_pct >= 65.0:
-        pct_color = YELLOW
-    elif active_ctx > 0 or has_turn:
-        pct_color = CYAN
-    else:
-        pct_color = ""
+    p_style = pct_ansi_style(real_pct, dim_code=DIM, bold_code=B)
 
     if active_ctx > 0 or has_turn:
         tok_label = "{}/{}".format(fmt_tok(active_ctx), fmt_tok(effective_limit))
-        ctx_seg = "{dim}上下文{r} {pc}{b}{pct:.1f}%{r} {dim}({tok}){r}".format(
-            dim=DIM, r=R, pc=pct_color, b=B, pct=real_pct, tok=tok_label
+        ctx_seg = "{dim}上下文{r} {ps}{pct:.1f}%{r} {dim}({tok}){r}".format(
+            dim=DIM, r=R, ps=p_style, pct=real_pct, tok=tok_label
         )
-        ctx_compact_seg = "{dim}上下文{r} {pc}{b}{pct:.1f}%{r}".format(
-            dim=DIM, r=R, pc=pct_color, b=B, pct=real_pct
+        ctx_compact_seg = "{dim}上下文{r} {ps}{pct:.1f}%{r}".format(
+            dim=DIM, r=R, ps=p_style, pct=real_pct
         )
     else:
-        ctx_seg = "{dim}上下文{r} {b}0.0%{r} {dim}(上限 {lim}){r}".format(
-            dim=DIM, r=R, b=B, lim=fmt_tok(effective_limit)
+        ctx_seg = "{dim}上下文{r} {dim}0.0%{r} {dim}(上限 {lim}){r}".format(
+            dim=DIM, r=R, lim=fmt_tok(effective_limit)
         )
-        ctx_compact_seg = "{dim}上下文{r} {b}0.0%{r}".format(dim=DIM, r=R, b=B)
+        ctx_compact_seg = "{dim}上下文{r} {dim}0.0%{r}".format(dim=DIM, r=R)
 
     sep = "{dim} · {r}".format(dim=DIM, r=R)
 
@@ -484,8 +508,9 @@ def main():
     warn_seg = ""
     warn_compact_seg = ""
     if real_pct >= 85.0:
-        warn_seg = "{red}{b}即将触发压缩{r}".format(red=RED, b=B, r=R)
-        warn_compact_seg = "{red}{b}将压缩{r}".format(red=RED, b=B, r=R)
+        warn_style = pct_ansi_style(max(real_pct, 88.0), dim_code=DIM, bold_code=B)
+        warn_seg = "{ws}即将触发压缩{r}".format(ws=warn_style, r=R)
+        warn_compact_seg = "{ws}将压缩{r}".format(ws=warn_style, r=R)
 
     def build_line():
         return sep.join(s for s in (ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg) if s)
