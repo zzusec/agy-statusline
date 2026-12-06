@@ -15,7 +15,7 @@ if ($LocalSource -and (Test-Path $LocalSource)) {
     Invoke-WebRequest -Uri $RepoRaw -UseBasicParsing -OutFile $TargetScript
 }
 
-if (Test-Path $SettingsFile) {
+if ((Test-Path $SettingsFile) -and -not (Test-Path "$SettingsFile.bak_statusline")) {
     Copy-Item $SettingsFile "$SettingsFile.bak_statusline" -Force
 }
 
@@ -24,7 +24,7 @@ import json, os
 p = r'''$SettingsFile'''
 cfg = {}
 if os.path.isfile(p):
-    with open(p, 'r', encoding='utf-8') as f:
+    with open(p, 'r', encoding='utf-8-sig') as f:
         s = f.read().strip()
         if s:
             cfg = json.loads(s)
@@ -32,7 +32,7 @@ cfg['statusLine'] = {
     'type': 'command',
     'command': 'python ~/.gemini/antigravity-cli/statusline.py',
     'enabled': True,
-    'stack_with_default': True,
+    'stack_with_default': False,
 }
 with open(p, 'w', encoding='utf-8') as f:
     json.dump(cfg, f, ensure_ascii=False, indent=2)

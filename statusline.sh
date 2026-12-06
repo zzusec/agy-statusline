@@ -12,10 +12,29 @@ without hardcoding model limits.
 import glob
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
+import unicodedata
 from urllib.parse import quote
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def visible_width(text):
+    """Calculates terminal column display width ignoring ANSI SGR codes."""
+    clean = _ANSI_RE.sub("", text or "")
+    width = 0
+    for ch in clean:
+        if unicodedata.combining(ch) or ord(ch) < 32:
+            continue
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            width += 2
+        else:
+            width += 1
+    return width
 
 
 def fmt_tok(n):
@@ -30,27 +49,23 @@ def fmt_tok(n):
     return str(n)
 
 
-def build_bar(pct, width=12):
+def build_bar(pct, width=12, fill_color="", empty_color="", reset=""):
+    """Builds a baseline-centered horizontal track bar (━ filled, ─ remaining)."""
     pct = max(0.0, min(100.0, float(pct or 0.0)))
-    exact = pct * width / 100.0
-    filled = int(exact)
-    rem = int((exact - filled) * 100)
-    chars = []
-    for i in range(width):
-        if i < filled:
-            chars.append("█")
-        elif i == filled:
-            if rem >= 75:
-                chars.append("▓")
-            elif rem >= 50:
-                chars.append("▒")
-            elif rem >= 25:
-                chars.append("░")
-            else:
-                chars.append("·")
-        else:
-            chars.append("·")
-    return "".join(chars)
+    if pct <= 0.0:
+        filled = 0
+    elif pct >= 99.5:
+        filled = width
+    else:
+        filled = int(pct * width / 100.0 + 0.5)
+        filled = max(1, min(width - 1, filled))
+    empty = width - filled
+    parts = []
+    if filled > 0:
+        parts.append("{}{}{}".format(fill_color, "━" * filled, reset if fill_color else ""))
+    if empty > 0:
+        parts.append("{}{}{}".format(empty_color, "─" * empty, reset if empty_color else ""))
+    return "".join(parts)
 
 
 # ─── Minimal Protobuf Wire Decoder (Zero External Dependencies) ──────────────
@@ -366,22 +381,15 @@ def main():
     GREEN = "\033[32m"
     YELLOW = "\033[33m"
     CYAN = "\033[36m"
-    MAGENTA = "\033[35m"
 
-    cols = int(data.get("terminal_width") or 100)
-
-    model_obj = data.get("model")
-    model_name = ""
-    if isinstance(model_obj, dict):
-        model_name = model_obj.get("display_name") or model_obj.get("id") or ""
-        effort = model_obj.get("effort") or ""
-        if effort and effort.lower() not in model_name.lower():
-            model_name = "{} ({})".format(model_name, effort)
-    elif isinstance(model_obj, str):
-        model_name = model_obj
+    raw_cols = int(data.get("terminal_width") or 0)
+    cols = raw_cols if raw_cols > 0 else 100
 
     cache_file, cache = load_cache()
     before_snapshot = json.dumps(cache, sort_keys=True)
+
+    cache.pop("_pid_starts", None)
+    cache.pop("_settings_stack", None)
 
     conv_id = data.get("conversation_id") or data.get("session_id") or ""
     t_path = data.get("transcript_path") or ""
@@ -436,61 +444,109 @@ def main():
     else:
         bar_color = CYAN
 
-    bar_width = 12 if cols >= 80 else 8
-    bar = build_bar(real_pct, bar_width)
+    def make_ctx_seg(bw):
+        if active_ctx > 0 or has_turn:
+            bar_str = build_bar(real_pct, bw, fill_color=bar_color, empty_color=DIM, reset=R)
+            tok_label = "{}/{}".format(fmt_tok(active_ctx), fmt_tok(effective_limit))
+            return "{dim}上下文{r} {bar} {b}{pct:.1f}%{r} {dim}({tok}){r}".format(
+                dim=DIM, r=R, bar=bar_str, b=B, pct=real_pct, tok=tok_label
+            )
+        bar_str = build_bar(0.0, bw, fill_color=DIM, empty_color=DIM, reset=R)
+        return "{dim}上下文{r} {bar} {b}0.0%{r} {dim}(上限 {lim}){r}".format(
+            dim=DIM, r=R, bar=bar_str, b=B, lim=fmt_tok(effective_limit)
+        )
 
-    if active_ctx > 0 or has_turn:
-        tok_label = "{}/{}".format(fmt_tok(active_ctx), fmt_tok(effective_limit))
-        ctx_seg = "{dim}上下文{r} {bc}{bar}{r} {b}{pct:.1f}%{r} {dim}({tok}){r}".format(
-            dim=DIM, r=R, bc=bar_color, bar=bar, b=B, pct=real_pct, tok=tok_label
-        )
-    else:
-        ctx_seg = "{dim}上下文{r} {dim}{bar}{r} {b}0.0%{r} {dim}(上限 {lim}){r}".format(
-            dim=DIM, r=R, bar=bar, b=B, lim=fmt_tok(effective_limit)
-        )
+    bar_width = 12 if cols >= 76 else 8
+    ctx_seg = make_ctx_seg(bar_width)
 
     sep = "{dim} · {r}".format(dim=DIM, r=R)
-    parts = []
 
-    if cols >= 105 and model_name:
-        parts.append("{m}◈ {name}{r}".format(m=MAGENTA, name=model_name, r=R))
-
-    parts.append(ctx_seg)
-
+    ckpt_seg = ""
+    ckpt_compact_seg = ""
     if ckpts > 0:
-        if cols >= 95 and peak_ctx > 0:
-            parts.append("{y}压缩×{n}{r}{dim}(峰{pk}){r}".format(
+        ckpt_compact_seg = "{y}压缩×{n}{r}".format(y=YELLOW, n=ckpts, r=R)
+        if cols >= 92 and peak_ctx > 0:
+            ckpt_seg = "{y}压缩×{n}{r}{dim}(峰{pk}){r}".format(
                 y=YELLOW, n=ckpts, r=R, dim=DIM, pk=fmt_tok(peak_ctx)
-            ))
+            )
         else:
-            parts.append("{y}压缩×{n}{r}".format(y=YELLOW, n=ckpts, r=R))
+            ckpt_seg = ckpt_compact_seg
 
+    cache_seg = ""
+    cache_compact_seg = ""
     if prompt_ctx > 0:
         cache_pct = c_read * 100.0 / float(prompt_ctx)
         cache_color = GREEN if cache_pct >= 50.0 else DIM
-        if cols >= 105 and ckpts == 0:
-            parts.append("{dim}缓存{r} {cc}{pct:.0f}%{r} {dim}({cr}){r}".format(
+        cache_compact_seg = "{dim}缓存{r} {cc}{pct:.0f}%{r}".format(
+            dim=DIM, r=R, cc=cache_color, pct=cache_pct
+        )
+        if cols >= 96 and ckpts == 0:
+            cache_seg = "{dim}缓存{r} {cc}{pct:.0f}%{r} {dim}({cr}){r}".format(
                 dim=DIM, r=R, cc=cache_color, pct=cache_pct, cr=fmt_tok(c_read)
-            ))
+            )
         else:
-            parts.append("{dim}缓存{r} {cc}{pct:.0f}%{r}".format(
-                dim=DIM, r=R, cc=cache_color, pct=cache_pct
-            ))
+            cache_seg = cache_compact_seg
 
-    if cols >= 85 and tot_out > 0:
-        parts.append("{dim}输出{r} {b}{out}{r}".format(dim=DIM, r=R, b=B, out=fmt_tok(tot_out)))
+    out_seg = ""
+    if cols >= 72 and tot_out > 0:
+        out_seg = "{dim}输出{r} {b}{out}{r}".format(dim=DIM, r=R, b=B, out=fmt_tok(tot_out))
 
+    cost_seg = ""
     cost_obj = data.get("cost")
-    if cols >= 95 and isinstance(cost_obj, dict) and cost_obj.get("total_usd") is not None:
+    if cols >= 88 and isinstance(cost_obj, dict) and cost_obj.get("total_usd") is not None:
         usd = float(cost_obj.get("total_usd") or 0.0)
         if usd > 0:
             usd_fmt = "${:.3f}".format(usd) if usd < 0.01 else "${:.2f}".format(usd)
-            parts.append("{dim}费用{r} {b}{u}{r}".format(dim=DIM, r=R, b=B, u=usd_fmt))
+            cost_seg = "{dim}费用{r} {b}{u}{r}".format(dim=DIM, r=R, b=B, u=usd_fmt)
 
+    warn_seg = ""
+    warn_compact_seg = ""
     if real_pct >= 85.0:
-        parts.append("{red}{b}即将触发压缩{r}".format(red=RED, b=B, r=R))
+        warn_seg = "{red}{b}即将触发压缩{r}".format(red=RED, b=B, r=R)
+        warn_compact_seg = "{red}{b}将压缩{r}".format(red=RED, b=B, r=R)
 
-    sys.stdout.write(sep.join(parts) + "\n")
+    def build_line():
+        return sep.join(s for s in (ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg) if s)
+
+    line = build_line()
+    if raw_cols > 0 and visible_width(line) > raw_cols:
+        # Gracefully compact/shed lower-priority segments so status line never wraps onto 2 rows
+        for step in range(9):
+            if step == 0 and cache_seg != cache_compact_seg:
+                cache_seg = cache_compact_seg
+            elif step == 1 and ckpt_seg != ckpt_compact_seg:
+                ckpt_seg = ckpt_compact_seg
+            elif step == 2 and cost_seg:
+                cost_seg = ""
+            elif step == 3 and bar_width > 8:
+                bar_width = 8
+                ctx_seg = make_ctx_seg(bar_width)
+            elif step == 4 and out_seg:
+                out_seg = ""
+            elif step == 5 and warn_seg and warn_seg != warn_compact_seg:
+                warn_seg = warn_compact_seg
+            elif step == 6 and cache_seg:
+                cache_seg = ""
+            elif step == 7 and bar_width > 6:
+                bar_width = 6
+                ctx_seg = make_ctx_seg(bar_width)
+            elif step == 8:
+                warn_seg = ""
+                ckpt_seg = ""
+            else:
+                continue
+            line = build_line()
+            if visible_width(line) <= raw_cols:
+                break
+
+    align = (os.environ.get("AGY_STATUSLINE_ALIGN") or "left").strip().lower()
+    if raw_cols > 0 and align in ("right", "center"):
+        vis_w = visible_width(line)
+        if vis_w < raw_cols:
+            pad = (raw_cols - vis_w) if align == "right" else ((raw_cols - vis_w) // 2)
+            line = (" " * pad) + line
+
+    sys.stdout.write(line + "\n")
 
 
 if __name__ == "__main__":

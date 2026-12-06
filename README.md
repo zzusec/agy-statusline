@@ -22,8 +22,8 @@
 `agy-statusline` 解决了这两个核心痛点：
 - **100% 官方下发真实分母（零写死、自动随服务端升级）**：直接以只读模式解析 `~/.gemini/antigravity-cli/conversations/<id>.db` 中服务端每轮下发的 Protobuf 字段（`gen_metadata` `f1.f9.f10.f4` 与 `executor_metadata` `f10.f2.f5`）。服务端昨天给 `256K` 就显示 `/256K`，今天升到 `512K` 就自动显示 `/512K`，未来开放 `900K` 或 `1.0M` 时第 1 轮对话落库即自动同步。
 - **静默压缩次数与历史峰值追踪**：按字节偏移增量扫描 `transcript.jsonl`（命中缓存 `< 0.5ms`），一旦会话发生过 `CHECKPOINT` 压缩，自动常驻显示 `压缩×N(峰XXXK)`。
-- **叠加不覆盖原生状态栏**：默认开启 `"stack_with_default": true`，保留 `agy` 原生状态栏（执行模式、快捷键等），在其下方追加单行监控条。
-- **零外部依赖**：纯 Python 3 标准库实现，兼容深浅色终端（16 色 ANSI）与窄屏自适应布局。
+- **单行精简零干扰**：默认设置 `"stack_with_default": false`，去除无用的模式/模型冗余标签，采用与中英文基线对齐的水平轨道条（`━`/`─`）和统一的 ` · ` 单流排版，窄屏自动渐进折叠绝不换行。
+- **零外部依赖**：纯 Python 3 标准库实现，兼容深浅色终端（16 色 ANSI）。
 
 ---
 
@@ -31,17 +31,17 @@
 
 **日常活跃会话：**
 ```text
-◈ Gemini 4 Carbon (High) · 上下文 ████▓······· 40.3% (206.1K/512K) · 缓存 97% (198.5K) · 输出 71.1K
+上下文 ━━━━━─────── 40.3% (206.1K/512K) · 缓存 97% (198.5K) · 输出 71.1K
 ```
 
 **经历过后台自动压缩的超长会话：**
 ```text
-◈ Gemini 4 Carbon (High) · 上下文 █████······· 43.4% (222.3K/512K) · 压缩×16(峰512.1K) · 缓存 99% · 输出 1.5M
+上下文 ━━━━━─────── 43.4% (222.3K/512K) · 压缩×16(峰512.1K) · 缓存 99% · 输出 1.5M
 ```
 
 **临近服务端自动压缩红线（`>= 85%` 红色预警）：**
 ```text
-◈ Claude Opus 5.5 (High) · 上下文 ██████████▒· 88.2% (451.6K/512K) · 缓存 94% (420.1K) · 输出 38.4K · 费用 $1.42 · 即将触发压缩
+上下文 ━━━━━━━━━━━─ 93.8% (480.2K/512K) · 缓存 99% (475.4K) · 输出 235.2K · 即将触发压缩
 ```
 
 ---
@@ -50,7 +50,7 @@
 
 ### macOS / Linux
 
-一行命令自动安装并写入 `~/.gemini/antigravity-cli/settings.json`（会自动备份原配置为 `settings.json.bak_statusline`，不改动任何已有权限或模型配置）：
+一行命令自动安装并写入 `~/.gemini/antigravity-cli/settings.json`（首次安装会自动备份原配置为 `settings.json.bak_statusline`，不改动任何已有权限或模型配置）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zzusec/agy-statusline/main/install.sh | bash
@@ -75,7 +75,7 @@ irm https://raw.githubusercontent.com/zzusec/agy-statusline/main/install.ps1 | i
 ## 立即生效与日常命令 (Usage)
 
 - **新开的 `agy` 终端会话**：安装完成后直接运行 `agy` 自动生效。
-- **当前已经打开的 `agy` 窗口**：在输入框执行一次以下命令即可热加载：
+- **当前已经打开的 `agy` 窗口**：若此前已启用 `statusline.sh`，更新脚本后下一轮刷新即自动生效；首次安装可在输入框执行一次热加载：
   ```text
   /statusline ~/.gemini/antigravity-cli/statusline.sh
   ```

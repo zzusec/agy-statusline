@@ -20,8 +20,9 @@ else
   curl -fsSL "${REPO_RAW}" -o "${TARGET_SCRIPT}"
 fi
 chmod +x "${TARGET_SCRIPT}"
+rm -f "${AGY_DIR}/.statusline_unstacked_at"
 
-if [ -f "${SETTINGS_FILE}" ]; then
+if [ -f "${SETTINGS_FILE}" ] && [ ! -f "${SETTINGS_FILE}.bak_statusline" ]; then
   cp "${SETTINGS_FILE}" "${SETTINGS_FILE}.bak_statusline"
 fi
 
@@ -31,7 +32,7 @@ import json, os, sys
 path = sys.argv[1]
 cfg = {}
 if os.path.isfile(path):
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:
         content = f.read().strip()
         if content:
             cfg = json.loads(content)
@@ -40,7 +41,7 @@ cfg["statusLine"] = {
     "type": "command",
     "command": "~/.gemini/antigravity-cli/statusline.sh",
     "enabled": True,
-    "stack_with_default": True,
+    "stack_with_default": False,
 }
 
 with open(path, "w", encoding="utf-8") as f:
