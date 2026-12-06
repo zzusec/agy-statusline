@@ -513,7 +513,7 @@ def main():
 
     out_seg = ""
     if cols >= 60 and tot_out > 0:
-        out_seg = "{dim}输出{r} {b}{out}{r}".format(dim=DIM, r=R, b=B, out=fmt_tok(tot_out))
+        out_seg = "{dim}输出 {out}{r}".format(dim=DIM, out=fmt_tok(tot_out), r=R)
 
     cost_seg = ""
     cost_obj = data.get("cost")
@@ -521,7 +521,7 @@ def main():
         usd = float(cost_obj.get("total_usd") or 0.0)
         if usd > 0:
             usd_fmt = "${:.3f}".format(usd) if usd < 0.01 else "${:.2f}".format(usd)
-            cost_seg = "{dim}费用{r} {b}{u}{r}".format(dim=DIM, r=R, b=B, u=usd_fmt)
+            cost_seg = "{dim}费用 {u}{r}".format(dim=DIM, u=usd_fmt, r=R)
 
     warn_seg = ""
     warn_compact_seg = ""
