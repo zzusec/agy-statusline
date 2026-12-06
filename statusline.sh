@@ -24,12 +24,11 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _MIN_SPLIT_GAP = 8
 
 _PCT_COLOR_STOPS = (
-    (18.0, (136, 140, 150)),  # Matches muted DIM label gray
-    (38.0, (184, 174, 142)),  # Soft warm sand
-    (58.0, (228, 186, 102)),  # Warm amber yellow
-    (75.0, (236, 136, 72)),   # Rich orange
-    (88.0, (230, 80, 66)),    # Vivid crimson
-    (100.0, (212, 42, 46)),   # Deep intense red
+    (18.0, (136, 141, 152)),  # Matches muted DIM label gray
+    (45.0, (166, 172, 184)),  # Soft slate gray
+    (70.0, (198, 204, 215)),  # Clear silver-gray
+    (88.0, (225, 230, 238)),  # Crisp snow-white
+    (100.0, (244, 246, 250)), # Full bright neutral white
 )
 
 
@@ -60,10 +59,10 @@ def fmt_tok(n):
 
 
 def pct_ansi_style(pct, dim_code="\033[2m", bold_code="\033[1m"):
-    """Returns progressive ANSI style: identical DIM gray at low %, deepening to warm amber -> orange -> deep red."""
+    """Returns calm monochrome ANSI style: muted DIM gray at low %, deepening to crisp bright white."""
     p = max(0.0, min(100.0, float(pct or 0.0)))
     if os.environ.get("NO_COLOR"):
-        return bold_code if p >= 65.0 else dim_code
+        return bold_code if p >= 75.0 else dim_code
     if p < 18.0:
         return dim_code
 
@@ -81,7 +80,7 @@ def pct_ansi_style(pct, dim_code="\033[2m", bold_code="\033[1m"):
             break
 
     fg = "\033[38;2;{};{};{}m".format(rgb[0], rgb[1], rgb[2])
-    return (bold_code + fg) if p >= 55.0 else fg
+    return (bold_code + fg) if p >= 75.0 else fg
 
 
 # ─── Minimal Protobuf Wire Decoder (Zero External Dependencies) ──────────────
