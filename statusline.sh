@@ -49,25 +49,6 @@ def fmt_tok(n):
     return str(n)
 
 
-def build_bar(pct, width=12, fill_color="", empty_color="", reset=""):
-    """Builds a baseline-centered horizontal track bar (━ filled, ─ remaining)."""
-    pct = max(0.0, min(100.0, float(pct or 0.0)))
-    if pct <= 0.0:
-        filled = 0
-    elif pct >= 99.5:
-        filled = width
-    else:
-        filled = int(pct * width / 100.0 + 0.5)
-        filled = max(1, min(width - 1, filled))
-    empty = width - filled
-    parts = []
-    if filled > 0:
-        parts.append("{}{}{}".format(fill_color, "━" * filled, reset if fill_color else ""))
-    if empty > 0:
-        parts.append("{}{}{}".format(empty_color, "─" * empty, reset if empty_color else ""))
-    return "".join(parts)
-
-
 # ─── Minimal Protobuf Wire Decoder (Zero External Dependencies) ──────────────
 def _decode_varint(buf, o):
     res = 0
@@ -438,26 +419,27 @@ def main():
     real_pct = (active_ctx * 100.0 / float(effective_limit)) if active_ctx > 0 else 0.0
 
     if real_pct >= 85.0:
-        bar_color = RED
+        pct_color = RED
     elif real_pct >= 65.0:
-        bar_color = YELLOW
+        pct_color = YELLOW
+    elif active_ctx > 0 or has_turn:
+        pct_color = CYAN
     else:
-        bar_color = CYAN
+        pct_color = ""
 
-    def make_ctx_seg(bw):
-        if active_ctx > 0 or has_turn:
-            bar_str = build_bar(real_pct, bw, fill_color=bar_color, empty_color=DIM, reset=R)
-            tok_label = "{}/{}".format(fmt_tok(active_ctx), fmt_tok(effective_limit))
-            return "{dim}上下文{r} {bar} {b}{pct:.1f}%{r} {dim}({tok}){r}".format(
-                dim=DIM, r=R, bar=bar_str, b=B, pct=real_pct, tok=tok_label
-            )
-        bar_str = build_bar(0.0, bw, fill_color=DIM, empty_color=DIM, reset=R)
-        return "{dim}上下文{r} {bar} {b}0.0%{r} {dim}(上限 {lim}){r}".format(
-            dim=DIM, r=R, bar=bar_str, b=B, lim=fmt_tok(effective_limit)
+    if active_ctx > 0 or has_turn:
+        tok_label = "{}/{}".format(fmt_tok(active_ctx), fmt_tok(effective_limit))
+        ctx_seg = "{dim}上下文{r} {pc}{b}{pct:.1f}%{r} {dim}({tok}){r}".format(
+            dim=DIM, r=R, pc=pct_color, b=B, pct=real_pct, tok=tok_label
         )
-
-    bar_width = 12 if cols >= 76 else 8
-    ctx_seg = make_ctx_seg(bar_width)
+        ctx_compact_seg = "{dim}上下文{r} {pc}{b}{pct:.1f}%{r}".format(
+            dim=DIM, r=R, pc=pct_color, b=B, pct=real_pct
+        )
+    else:
+        ctx_seg = "{dim}上下文{r} {b}0.0%{r} {dim}(上限 {lim}){r}".format(
+            dim=DIM, r=R, b=B, lim=fmt_tok(effective_limit)
+        )
+        ctx_compact_seg = "{dim}上下文{r} {b}0.0%{r}".format(dim=DIM, r=R, b=B)
 
     sep = "{dim} · {r}".format(dim=DIM, r=R)
 
@@ -465,7 +447,7 @@ def main():
     ckpt_compact_seg = ""
     if ckpts > 0:
         ckpt_compact_seg = "{y}压缩×{n}{r}".format(y=YELLOW, n=ckpts, r=R)
-        if cols >= 92 and peak_ctx > 0:
+        if cols >= 80 and peak_ctx > 0:
             ckpt_seg = "{y}压缩×{n}{r}{dim}(峰{pk}){r}".format(
                 y=YELLOW, n=ckpts, r=R, dim=DIM, pk=fmt_tok(peak_ctx)
             )
@@ -480,7 +462,7 @@ def main():
         cache_compact_seg = "{dim}缓存{r} {cc}{pct:.0f}%{r}".format(
             dim=DIM, r=R, cc=cache_color, pct=cache_pct
         )
-        if cols >= 96 and ckpts == 0:
+        if cols >= 84 and ckpts == 0:
             cache_seg = "{dim}缓存{r} {cc}{pct:.0f}%{r} {dim}({cr}){r}".format(
                 dim=DIM, r=R, cc=cache_color, pct=cache_pct, cr=fmt_tok(c_read)
             )
@@ -488,12 +470,12 @@ def main():
             cache_seg = cache_compact_seg
 
     out_seg = ""
-    if cols >= 72 and tot_out > 0:
+    if cols >= 60 and tot_out > 0:
         out_seg = "{dim}输出{r} {b}{out}{r}".format(dim=DIM, r=R, b=B, out=fmt_tok(tot_out))
 
     cost_seg = ""
     cost_obj = data.get("cost")
-    if cols >= 88 and isinstance(cost_obj, dict) and cost_obj.get("total_usd") is not None:
+    if cols >= 76 and isinstance(cost_obj, dict) and cost_obj.get("total_usd") is not None:
         usd = float(cost_obj.get("total_usd") or 0.0)
         if usd > 0:
             usd_fmt = "${:.3f}".format(usd) if usd < 0.01 else "${:.2f}".format(usd)
@@ -511,28 +493,24 @@ def main():
     line = build_line()
     if raw_cols > 0 and visible_width(line) > raw_cols:
         # Gracefully compact/shed lower-priority segments so status line never wraps onto 2 rows
-        for step in range(9):
+        for step in range(8):
             if step == 0 and cache_seg != cache_compact_seg:
                 cache_seg = cache_compact_seg
             elif step == 1 and ckpt_seg != ckpt_compact_seg:
                 ckpt_seg = ckpt_compact_seg
             elif step == 2 and cost_seg:
                 cost_seg = ""
-            elif step == 3 and bar_width > 8:
-                bar_width = 8
-                ctx_seg = make_ctx_seg(bar_width)
-            elif step == 4 and out_seg:
+            elif step == 3 and out_seg:
                 out_seg = ""
-            elif step == 5 and warn_seg and warn_seg != warn_compact_seg:
+            elif step == 4 and warn_seg and warn_seg != warn_compact_seg:
                 warn_seg = warn_compact_seg
-            elif step == 6 and cache_seg:
+            elif step == 5 and cache_seg:
                 cache_seg = ""
-            elif step == 7 and bar_width > 6:
-                bar_width = 6
-                ctx_seg = make_ctx_seg(bar_width)
-            elif step == 8:
+            elif step == 6 and (warn_seg or ckpt_seg):
                 warn_seg = ""
                 ckpt_seg = ""
+            elif step == 7 and ctx_seg != ctx_compact_seg:
+                ctx_seg = ctx_compact_seg
             else:
                 continue
             line = build_line()
