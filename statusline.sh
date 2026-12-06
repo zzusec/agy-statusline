@@ -21,6 +21,7 @@ from urllib.parse import quote
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_MIN_SPLIT_GAP = 8
 
 _PCT_COLOR_STOPS = (
     (18.0, (136, 140, 150)),  # Matches muted DIM label gray
@@ -377,6 +378,24 @@ def scan_transcript_incremental(t_path, cache):
     }
 
 
+def _parse_model_labels(model_obj):
+    """Returns (full_label, compact_label) such as ('Gemini 4 Carbon (High)', 'Gemini 4 Carbon')."""
+    if isinstance(model_obj, dict):
+        raw_disp = (model_obj.get("display_name") or model_obj.get("id") or "").strip()
+        effort = (model_obj.get("effort") or "").strip()
+        base = raw_disp
+        if effort:
+            suffix = " ({})".format(effort)
+            if raw_disp.lower().endswith(suffix.lower()):
+                base = raw_disp[: -len(suffix)].strip()
+        full = "{} ({})".format(base, effort) if (base and effort) else raw_disp
+        return full, base
+    if isinstance(model_obj, str):
+        s = model_obj.strip()
+        return s, s
+    return "", ""
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -512,42 +531,69 @@ def main():
         warn_seg = "{ws}即将触发压缩{r}".format(ws=warn_style, r=R)
         warn_compact_seg = "{ws}将压缩{r}".format(ws=warn_style, r=R)
 
-    def build_line():
-        return sep.join(s for s in (ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg) if s)
+    full_model, base_model = _parse_model_labels(data.get("model"))
+    model_seg = "{dim}{m}{r}".format(dim=DIM, m=full_model, r=R) if full_model else ""
+    model_compact_seg = "{dim}{m}{r}".format(dim=DIM, m=base_model, r=R) if base_model else ""
 
-    line = build_line()
-    if raw_cols > 0 and visible_width(line) > raw_cols:
+    align = (os.environ.get("AGY_STATUSLINE_ALIGN") or "split").strip().lower()
+
+    def build_sides():
+        left = sep.join(s for s in (ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg) if s)
+        right = model_seg
+        return left, right
+
+    def total_needed_width(left, right):
+        if align == "split" and raw_cols > 0 and left and right:
+            return visible_width(left) + _MIN_SPLIT_GAP + visible_width(right)
+        joined = sep.join(s for s in (left, right) if s)
+        return visible_width(joined)
+
+    left_line, right_line = build_sides()
+    if raw_cols > 0 and total_needed_width(left_line, right_line) > raw_cols:
         # Gracefully compact/shed lower-priority segments so status line never wraps onto 2 rows
-        for step in range(8):
+        for step in range(10):
             if step == 0 and cache_seg != cache_compact_seg:
                 cache_seg = cache_compact_seg
             elif step == 1 and ckpt_seg != ckpt_compact_seg:
                 ckpt_seg = ckpt_compact_seg
             elif step == 2 and cost_seg:
                 cost_seg = ""
-            elif step == 3 and out_seg:
+            elif step == 3 and model_seg != model_compact_seg:
+                model_seg = model_compact_seg
+            elif step == 4 and out_seg:
                 out_seg = ""
-            elif step == 4 and warn_seg and warn_seg != warn_compact_seg:
+            elif step == 5 and model_seg:
+                model_seg = ""
+            elif step == 6 and warn_seg and warn_seg != warn_compact_seg:
                 warn_seg = warn_compact_seg
-            elif step == 5 and cache_seg:
+            elif step == 7 and cache_seg:
                 cache_seg = ""
-            elif step == 6 and (warn_seg or ckpt_seg):
+            elif step == 8 and (warn_seg or ckpt_seg):
                 warn_seg = ""
                 ckpt_seg = ""
-            elif step == 7 and ctx_seg != ctx_compact_seg:
+            elif step == 9 and ctx_seg != ctx_compact_seg:
                 ctx_seg = ctx_compact_seg
             else:
                 continue
-            line = build_line()
-            if visible_width(line) <= raw_cols:
+            left_line, right_line = build_sides()
+            if total_needed_width(left_line, right_line) <= raw_cols:
                 break
 
-    align = (os.environ.get("AGY_STATUSLINE_ALIGN") or "left").strip().lower()
-    if raw_cols > 0 and align in ("right", "center"):
-        vis_w = visible_width(line)
-        if vis_w < raw_cols:
-            pad = (raw_cols - vis_w) if align == "right" else ((raw_cols - vis_w) // 2)
-            line = (" " * pad) + line
+    if align == "split" and raw_cols > 0 and left_line and right_line:
+        lw = visible_width(left_line)
+        rw = visible_width(right_line)
+        gap = raw_cols - lw - rw
+        if gap >= _MIN_SPLIT_GAP:
+            line = left_line + (" " * gap) + right_line
+        else:
+            line = sep.join((left_line, right_line))
+    else:
+        line = sep.join(s for s in (left_line, right_line) if s)
+        if raw_cols > 0 and align in ("right", "center"):
+            vis_w = visible_width(line)
+            if vis_w < raw_cols:
+                pad = (raw_cols - vis_w) if align == "right" else ((raw_cols - vis_w) // 2)
+                line = (" " * pad) + line
 
     sys.stdout.write(line + "\n")
 
