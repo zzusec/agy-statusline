@@ -527,9 +527,8 @@ def main():
     warn_seg = ""
     warn_compact_seg = ""
     if real_pct >= 85.0:
-        warn_style = pct_ansi_style(max(real_pct, 88.0), dim_code=DIM, bold_code=B)
-        warn_seg = "{ws}即将触发压缩{r}".format(ws=warn_style, r=R)
-        warn_compact_seg = "{ws}将压缩{r}".format(ws=warn_style, r=R)
+        warn_seg = "{dim}即将触发压缩{r}".format(dim=DIM, r=R)
+        warn_compact_seg = "{dim}将压缩{r}".format(dim=DIM, r=R)
 
     full_model, base_model = _parse_model_labels(data.get("model"))
     model_seg = "{dim}{m}{r}".format(dim=DIM, m=full_model, r=R) if full_model else ""
