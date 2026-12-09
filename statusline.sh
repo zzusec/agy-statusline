@@ -540,6 +540,32 @@ def save_cache(cache_file, cache):
         pass
 
 
+def resolve_transcript_path(t_path, conv_id):
+    """Resolves actual transcript.jsonl path on disk (handles antigravity vs antigravity-cli paths)."""
+    if t_path:
+        expanded = os.path.expanduser(t_path)
+        if os.path.isfile(expanded):
+            return expanded
+        norm_exp = expanded.replace("\\", "/")
+        if "/.gemini/antigravity/brain/" in norm_exp:
+            alt = norm_exp.replace(
+                "/.gemini/antigravity/brain/", "/.gemini/antigravity-cli/brain/"
+            )
+            if os.path.isfile(alt):
+                return alt
+    cid = (conv_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if cid and "/" not in cid and "\\" not in cid:
+        for sub in ("antigravity-cli", "antigravity"):
+            cand = os.path.expanduser(
+                "~/.gemini/{}/brain/{}/.system_generated/logs/transcript.jsonl".format(
+                    sub, cid
+                )
+            )
+            if os.path.isfile(cand):
+                return cand
+    return ""
+
+
 def scan_transcript_incremental(t_path, cache, dir_cache=None):
     """Incrementally scans transcript.jsonl for checkpoints, peak context, last turn, and active project."""
     if not t_path:
@@ -755,8 +781,14 @@ def main():
     cache.pop("_pid_starts", None)
     cache.pop("_settings_stack", None)
 
-    conv_id = data.get("conversation_id") or data.get("session_id") or ""
-    t_path = data.get("transcript_path") or ""
+    conv_id = (
+        data.get("conversation_id")
+        or data.get("conversationId")
+        or data.get("session_id")
+        or ""
+    )
+    raw_t_path = data.get("transcript_path") or data.get("transcriptPath") or ""
+    t_path = resolve_transcript_path(raw_t_path, conv_id)
 
     dir_cache = {}
     t_stats = scan_transcript_incremental(t_path, cache, dir_cache=dir_cache)

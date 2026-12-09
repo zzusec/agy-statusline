@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.1] - 2026-12-09
+
+### Fixed
+- **修复 `transcript_path` 目录名不一致导致实机漏读 `transcript.jsonl`**：当 `agy` 传入 `~/.gemini/antigravity/brain/...` 而实际落盘在 `~/.gemini/antigravity-cli/brain/<conversation_id>/...` 时自动回退解析真实路径，确保实时状态栏立刻刷新黄色项目名与 `压缩×N` 计数。
+
 ## [1.2.0] - 2026-12-09
 
 ### Added
