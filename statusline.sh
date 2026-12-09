@@ -22,12 +22,31 @@ from urllib.parse import quote
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _MIN_SPLIT_GAP = 8
-_TRANSCRIPT_CACHE_VER = 2
+_TRANSCRIPT_CACHE_VER = 4
 _MAX_PROJ_SCORE = 24.0
 
 _HOME_NORM = os.path.expanduser("~").replace("\\", "/").rstrip("/")
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
 _BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9._\u4e00-\u9fff-]{2,48}")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_XML_TAG_RE = re.compile(r"</?[A-Za-z_][A-Za-z0-9_-]*[^>]*>")
+_URL_RE = re.compile(r"https?://\S+")
+_RAW_PATH_STRIP_RE = re.compile(
+    r"(?:file://)?(?:/Users/[^\s,，。：:;；\"'`\])}]+|~/[^\s,，。：:;；\"'`\])}]+|/Volumes/[^\s,，。：:;；\"'`\])}]+|/mnt/[^\s,，。：:;；\"'`\])}]+|[A-Za-z]:[\\/][^\s,，。：:;；\"'`\])}]+)"
+)
+_BOILERPLATE_PREFIX_RE = re.compile(
+    r"^(?:本项目是\s*[A-Za-z0-9._-]*|该项目(?:仓库)?(?:中|里|内)?|目前(?:发现)?(?:一个|有个)?(?:很|非常)?(?:严重的)?问题|我(?:现在|目前|其实|经常)?(?:发现|遇到|希望|想要|觉得)?|请?(?:帮我|麻烦你?|帮忙)(?:看看|解决|修复|实现|处理|检查|分析|排查)?|或者|尽快)\s*"
+)
+_SHORT_REPLY_IGNORE = frozenset({
+    "继续", "jixu", "continue", "好的", "好", "收到", "可以", "行", "要",
+    "ok", "okay", "yes", "no", "嗯", "对", "是的", "确认", "同意",
+})
+_GENERIC_STEP_KEYWORDS = (
+    "提交代码", "代码提交", "推送到", "远端仓库", "GitHub 仓库", "更新文档",
+    "更新变更日志", "CHANGELOG", "回归测试", "全平台回归", "冒烟测试", "实测验收",
+    "端到端自测", "自测", "会话验收", "验收", "本机安装", "编译并安装",
+    "构建安装", "正式包", "发布 GitHub",
+)
 
 _IGNORE_DIRS = frozenset({
     "Library", "Desktop", "Downloads", "Documents", "Pictures", "Movies",
@@ -300,6 +319,106 @@ def resolve_project_label(data, t_stats, dir_cache):
         key=lambda kv: (round(kv[1], 3), 1 if kv[0] == last_proj else 0),
     )
     return best_name
+
+
+def _clean_task_clause(clause):
+    s = (clause or "").strip(" \t\r\n，,。！？!?：:;；、-—·`'\"“”‘’()（）[]【】")
+    for _ in range(3):
+        nxt = _BOILERPLATE_PREFIX_RE.sub("", s).strip(
+            " \t\r\n，,。！？!?：:;；、-—·`'\"“”‘’()（）[]【】"
+        )
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def _extract_user_task_summary(raw_text):
+    """Extracts a concise, path-free task summary from a substantive user prompt."""
+    if not raw_text:
+        return ""
+    s = raw_text.strip()
+    if s.startswith("/") and " " not in s.splitlines()[0]:
+        return ""
+    s = _MD_LINK_RE.sub(r"\1", s)
+    s = _XML_TAG_RE.sub(" ", s)
+    s = _URL_RE.sub(" ", s)
+    s = _RAW_PATH_STRIP_RE.sub(" ", s)
+    s = re.sub(r"`([^`]{1,40})`", r"\1", s)
+
+    clauses = re.split(r"[。！？!?\r\n；;，,]+", s)
+    for cl in clauses:
+        cleaned = re.sub(r"\s+", " ", _clean_task_clause(cl)).strip()
+        if not cleaned or cleaned.lower() in _SHORT_REPLY_IGNORE:
+            continue
+        if visible_width(cleaned) >= 6:
+            return cleaned
+    whole = re.sub(r"\s+", " ", _clean_task_clause(s)).strip()
+    if whole and whole.lower() not in _SHORT_REPLY_IGNORE and visible_width(whole) >= 6:
+        return whole
+    return ""
+
+
+def _pick_step_task_summary(steps):
+    """Selects the most informative active/core feature step from update_steps."""
+    if not isinstance(steps, list) or not steps:
+        return ""
+    valid = [
+        (str(it.get("title") or "").strip(), str(it.get("status") or "").strip())
+        for it in steps
+        if isinstance(it, dict) and str(it.get("title") or "").strip()
+    ]
+    if not valid:
+        return ""
+
+    def is_generic(title):
+        return any(kw in title for kw in _GENERIC_STEP_KEYWORDS)
+
+    # 1. Active in_progress non-generic step
+    for title, st in valid:
+        if st == "in_progress" and not is_generic(title):
+            return title
+
+    # 2. Core non-generic step (prefer implementation/fix step over initial "排查/盘点" when done)
+    non_generic = [t for t, _ in valid if not is_generic(t)]
+    if non_generic:
+        impl = [
+            t for t in non_generic if not t.startswith(("排查", "盘点", "检查", "定位", "阅读"))
+        ]
+        pool = impl if impl else non_generic
+        return pool[-1] if len(pool) > 1 else pool[0]
+
+    return valid[0][0]
+
+
+def resolve_task_label(data, t_stats, proj_label):
+    """Determines the concise task summary shown beside the project pill."""
+    toggle = (os.environ.get("AGY_STATUSLINE_TASK") or "").strip().lower()
+    if toggle in ("0", "off", "false", "no"):
+        return ""
+    manual = (os.environ.get("AGY_TASK") or "").strip()
+    if manual:
+        return manual
+
+    raw = str((t_stats or {}).get("task_summary") or "").strip()
+    if not raw:
+        conv_title = str(data.get("conversation_title") or "").strip()
+        if conv_title:
+            raw = _clean_task_clause(conv_title)
+    if not raw:
+        return ""
+
+    if proj_label:
+        strip_proj_re = re.compile(
+            r"^(?:在\s*)?" + re.escape(proj_label) + r"(?:\s*(?:项目|仓库)?(?:中|里|内|的|上))?\s*",
+            re.IGNORECASE,
+        )
+        stripped = _clean_task_clause(strip_proj_re.sub("", raw))
+        if stripped:
+            raw = stripped
+        elif raw.lower() == proj_label.lower():
+            return ""
+    return raw
 
 
 def fmt_tok(n):
@@ -604,6 +723,7 @@ def scan_transcript_incremental(t_path, cache, dir_cache=None):
             if isinstance(k, str) and isinstance(v, (int, float))
         }
         last_proj = str(entry.get("last_proj") or "")
+        task_summary = str(entry.get("task_summary") or "")
     else:
         offset = 0
         ckpts = 0
@@ -612,6 +732,7 @@ def scan_transcript_incremental(t_path, cache, dir_cache=None):
         last_turn = None
         proj_scores = {}
         last_proj = ""
+        task_summary = ""
 
     if offset < f_size:
         try:
@@ -645,6 +766,9 @@ def scan_transcript_incremental(t_path, cache, dir_cache=None):
                             m_req = _USER_REQ_RE.search(txt)
                             if m_req:
                                 txt = m_req.group(1)
+                            u_task = _extract_user_task_summary(txt)
+                            if u_task:
+                                task_summary = u_task
                             hits = _extract_projects_from_text(
                                 txt, dir_cache, allow_bare_tokens=True
                             )
@@ -687,7 +811,18 @@ def scan_transcript_incremental(t_path, cache, dir_cache=None):
                                 if not isinstance(tc, dict):
                                     continue
                                 tname = tc.get("name") or ""
-                                args_s = json.dumps(tc.get("args") or tc, ensure_ascii=False)
+                                tc_args = tc.get("args")
+                                if tname == "update_steps" and isinstance(tc_args, dict):
+                                    raw_steps = tc_args.get("steps")
+                                    if isinstance(raw_steps, str):
+                                        try:
+                                            raw_steps = json.loads(raw_steps)
+                                        except Exception:
+                                            raw_steps = None
+                                    s_task = _pick_step_task_summary(raw_steps)
+                                    if s_task:
+                                        task_summary = s_task
+                                args_s = json.dumps(tc_args or tc, ensure_ascii=False)
                                 hits = _extract_projects_from_text(
                                     args_s, dir_cache, allow_bare_tokens=False
                                 )
@@ -721,6 +856,7 @@ def scan_transcript_incremental(t_path, cache, dir_cache=None):
                     "last_turn": last_turn,
                     "proj_scores": proj_scores,
                     "last_proj": last_proj,
+                    "task_summary": task_summary,
                 }
         except Exception:
             pass
@@ -732,6 +868,7 @@ def scan_transcript_incremental(t_path, cache, dir_cache=None):
         "last_turn": last_turn,
         "proj_scores": proj_scores,
         "last_proj": last_proj,
+        "task_summary": task_summary,
     }
 
 
@@ -771,6 +908,8 @@ def main():
     DIM = "" if no_color else "\033[2m"
     GREEN = "" if no_color else "\033[32m"
     YELLOW = "" if no_color else "\033[33m"
+    PILL_GOLD = "" if no_color else "\033[1;38;5;16;48;5;220m"
+    TASK_GOLD = "" if no_color else "\033[38;5;221m"
 
     raw_cols = int(data.get("terminal_width") or 0)
     cols = raw_cols if raw_cols > 0 else 100
@@ -795,6 +934,7 @@ def main():
     ckpts = int(t_stats["ckpts"]) if t_stats else 0
     peak_ctx = int(t_stats["peak_ctx"]) if t_stats else 0
     proj_label = resolve_project_label(data, t_stats, dir_cache)
+    task_label = resolve_task_label(data, t_stats, proj_label)
 
     server_limit, _ = resolve_server_compaction_limit(conv_id, t_path, cache)
 
@@ -854,10 +994,29 @@ def main():
 
     proj_seg = ""
     proj_compact_seg = ""
+    proj_tiny_seg = ""
     if proj_label:
-        proj_seg = "{y}{p}{r}".format(y=YELLOW, p=proj_label, r=R)
-        short_proj = truncate_visible(proj_label, 16)
-        proj_compact_seg = "{y}{p}{r}".format(y=YELLOW, p=short_proj, r=R)
+        short_proj = truncate_visible(proj_label, 20)
+        tiny_proj = truncate_visible(proj_label, 12)
+        if no_color:
+            proj_seg = "[{}]".format(proj_label)
+            proj_compact_seg = "[{}]".format(short_proj)
+            proj_tiny_seg = "[{}]".format(tiny_proj)
+        else:
+            proj_seg = "{pill} {p} {r}".format(pill=PILL_GOLD, p=proj_label, r=R)
+            proj_compact_seg = "{pill} {p} {r}".format(pill=PILL_GOLD, p=short_proj, r=R)
+            proj_tiny_seg = "{pill} {p} {r}".format(pill=PILL_GOLD, p=tiny_proj, r=R)
+
+    task_seg = ""
+    task_med_seg = ""
+    task_compact_seg = ""
+    if task_label:
+        t18 = truncate_visible(task_label, 18)
+        t14 = truncate_visible(task_label, 14)
+        t10 = truncate_visible(task_label, 10)
+        task_seg = "{tg}{t}{r}".format(tg=TASK_GOLD, t=t18, r=R)
+        task_med_seg = "{tg}{t}{r}".format(tg=TASK_GOLD, t=t14, r=R)
+        task_compact_seg = "{tg}{t}{r}".format(tg=TASK_GOLD, t=t10, r=R)
 
     ckpt_seg = ""
     ckpt_compact_seg = ""
@@ -910,9 +1069,13 @@ def main():
     align = (os.environ.get("AGY_STATUSLINE_ALIGN") or "split").strip().lower()
 
     def build_sides():
+        if proj_seg and task_seg:
+            ident_seg = proj_seg + " " + task_seg
+        else:
+            ident_seg = proj_seg or task_seg
         left = sep.join(
             s
-            for s in (proj_seg, ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg)
+            for s in (ident_seg, ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg)
             if s
         )
         right = model_seg
@@ -927,8 +1090,8 @@ def main():
     left_line, right_line = build_sides()
     if raw_cols > 0 and total_needed_width(left_line, right_line) > raw_cols:
         # Gracefully compact/shed lower-priority segments so status line never wraps onto 2 rows,
-        # while keeping project identity (proj_seg) anchored on screen even on narrow tiled panes.
-        for step in range(11):
+        # while preserving the high-contrast project pill + concise task summary on tiled panes.
+        for step in range(15):
             if step == 0 and cache_seg != cache_compact_seg:
                 cache_seg = cache_compact_seg
             elif step == 1 and ckpt_seg != ckpt_compact_seg:
@@ -939,19 +1102,27 @@ def main():
                 model_seg = model_compact_seg
             elif step == 4 and out_seg:
                 out_seg = ""
-            elif step == 5 and proj_seg != proj_compact_seg:
-                proj_seg = proj_compact_seg
-            elif step == 6 and model_seg:
-                model_seg = ""
-            elif step == 7 and warn_seg and warn_seg != warn_compact_seg:
-                warn_seg = warn_compact_seg
-            elif step == 8 and cache_seg:
+            elif step == 5 and task_seg != task_med_seg:
+                task_seg = task_med_seg
+            elif step == 6 and task_seg != task_compact_seg:
+                task_seg = task_compact_seg
+            elif step == 7 and cache_seg:
                 cache_seg = ""
-            elif step == 9 and (warn_seg or ckpt_seg):
+            elif step == 8 and proj_seg != proj_compact_seg:
+                proj_seg = proj_compact_seg
+            elif step == 9 and model_seg:
+                model_seg = ""
+            elif step == 10 and warn_seg and warn_seg != warn_compact_seg:
+                warn_seg = warn_compact_seg
+            elif step == 11 and task_seg:
+                task_seg = ""
+            elif step == 12 and (warn_seg or ckpt_seg):
                 warn_seg = ""
                 ckpt_seg = ""
-            elif step == 10 and ctx_seg != ctx_compact_seg:
+            elif step == 13 and ctx_seg != ctx_compact_seg:
                 ctx_seg = ctx_compact_seg
+            elif step == 14 and proj_seg != proj_tiny_seg:
+                proj_seg = proj_tiny_seg
             else:
                 continue
             left_line, right_line = build_sides()
