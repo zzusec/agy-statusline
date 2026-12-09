@@ -908,8 +908,7 @@ def main():
     DIM = "" if no_color else "\033[2m"
     GREEN = "" if no_color else "\033[32m"
     YELLOW = "" if no_color else "\033[33m"
-    PILL_GOLD = "" if no_color else "\033[1;38;5;16;48;5;220m"
-    TASK_GOLD = "" if no_color else "\033[38;5;221m"
+    TEXT_GOLD = "" if no_color else "\033[38;5;221m"
 
     raw_cols = int(data.get("terminal_width") or 0)
     cols = raw_cols if raw_cols > 0 else 100
@@ -998,25 +997,20 @@ def main():
     if proj_label:
         short_proj = truncate_visible(proj_label, 20)
         tiny_proj = truncate_visible(proj_label, 12)
-        if no_color:
-            proj_seg = "[{}]".format(proj_label)
-            proj_compact_seg = "[{}]".format(short_proj)
-            proj_tiny_seg = "[{}]".format(tiny_proj)
-        else:
-            proj_seg = "{pill} {p} {r}".format(pill=PILL_GOLD, p=proj_label, r=R)
-            proj_compact_seg = "{pill} {p} {r}".format(pill=PILL_GOLD, p=short_proj, r=R)
-            proj_tiny_seg = "{pill} {p} {r}".format(pill=PILL_GOLD, p=tiny_proj, r=R)
+        proj_seg = "{tg}{p}{r}".format(tg=TEXT_GOLD, p=proj_label, r=R)
+        proj_compact_seg = "{tg}{p}{r}".format(tg=TEXT_GOLD, p=short_proj, r=R)
+        proj_tiny_seg = "{tg}{p}{r}".format(tg=TEXT_GOLD, p=tiny_proj, r=R)
 
     task_seg = ""
     task_med_seg = ""
     task_compact_seg = ""
     if task_label:
         t18 = truncate_visible(task_label, 18)
-        t14 = truncate_visible(task_label, 14)
+        t15 = truncate_visible(task_label, 15)
         t10 = truncate_visible(task_label, 10)
-        task_seg = "{tg}{t}{r}".format(tg=TASK_GOLD, t=t18, r=R)
-        task_med_seg = "{tg}{t}{r}".format(tg=TASK_GOLD, t=t14, r=R)
-        task_compact_seg = "{tg}{t}{r}".format(tg=TASK_GOLD, t=t10, r=R)
+        task_seg = "{tg}{t}{r}".format(tg=TEXT_GOLD, t=t18, r=R)
+        task_med_seg = "{tg}{t}{r}".format(tg=TEXT_GOLD, t=t15, r=R)
+        task_compact_seg = "{tg}{t}{r}".format(tg=TEXT_GOLD, t=t10, r=R)
 
     ckpt_seg = ""
     ckpt_compact_seg = ""
@@ -1069,13 +1063,9 @@ def main():
     align = (os.environ.get("AGY_STATUSLINE_ALIGN") or "split").strip().lower()
 
     def build_sides():
-        if proj_seg and task_seg:
-            ident_seg = proj_seg + " " + task_seg
-        else:
-            ident_seg = proj_seg or task_seg
         left = sep.join(
             s
-            for s in (ident_seg, ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg)
+            for s in (proj_seg, task_seg, ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg)
             if s
         )
         right = model_seg
@@ -1090,7 +1080,7 @@ def main():
     left_line, right_line = build_sides()
     if raw_cols > 0 and total_needed_width(left_line, right_line) > raw_cols:
         # Gracefully compact/shed lower-priority segments so status line never wraps onto 2 rows,
-        # while preserving the high-contrast project pill + concise task summary on tiled panes.
+        # while keeping project name and readable task summary prioritized on tiled panes.
         for step in range(15):
             if step == 0 and cache_seg != cache_compact_seg:
                 cache_seg = cache_compact_seg
@@ -1104,10 +1094,10 @@ def main():
                 out_seg = ""
             elif step == 5 and task_seg != task_med_seg:
                 task_seg = task_med_seg
-            elif step == 6 and task_seg != task_compact_seg:
-                task_seg = task_compact_seg
-            elif step == 7 and cache_seg:
+            elif step == 6 and cache_seg:
                 cache_seg = ""
+            elif step == 7 and task_seg != task_compact_seg:
+                task_seg = task_compact_seg
             elif step == 8 and proj_seg != proj_compact_seg:
                 proj_seg = proj_compact_seg
             elif step == 9 and model_seg:
