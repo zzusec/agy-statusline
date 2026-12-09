@@ -908,7 +908,8 @@ def main():
     DIM = "" if no_color else "\033[2m"
     GREEN = "" if no_color else "\033[32m"
     YELLOW = "" if no_color else "\033[33m"
-    TEXT_GOLD = "" if no_color else "\033[38;5;221m"
+    PROJ_GOLD = "" if no_color else "\033[38;5;221m"
+    TASK_BLUE = "" if no_color else "\033[38;5;110m"
 
     raw_cols = int(data.get("terminal_width") or 0)
     cols = raw_cols if raw_cols > 0 else 100
@@ -997,9 +998,9 @@ def main():
     if proj_label:
         short_proj = truncate_visible(proj_label, 20)
         tiny_proj = truncate_visible(proj_label, 12)
-        proj_seg = "{tg}{p}{r}".format(tg=TEXT_GOLD, p=proj_label, r=R)
-        proj_compact_seg = "{tg}{p}{r}".format(tg=TEXT_GOLD, p=short_proj, r=R)
-        proj_tiny_seg = "{tg}{p}{r}".format(tg=TEXT_GOLD, p=tiny_proj, r=R)
+        proj_seg = "{pg}{p}{r}".format(pg=PROJ_GOLD, p=proj_label, r=R)
+        proj_compact_seg = "{pg}{p}{r}".format(pg=PROJ_GOLD, p=short_proj, r=R)
+        proj_tiny_seg = "{pg}{p}{r}".format(pg=PROJ_GOLD, p=tiny_proj, r=R)
 
     task_seg = ""
     task_med_seg = ""
@@ -1008,9 +1009,9 @@ def main():
         t18 = truncate_visible(task_label, 18)
         t15 = truncate_visible(task_label, 15)
         t10 = truncate_visible(task_label, 10)
-        task_seg = "{tg}{t}{r}".format(tg=TEXT_GOLD, t=t18, r=R)
-        task_med_seg = "{tg}{t}{r}".format(tg=TEXT_GOLD, t=t15, r=R)
-        task_compact_seg = "{tg}{t}{r}".format(tg=TEXT_GOLD, t=t10, r=R)
+        task_seg = "{tb}{t}{r}".format(tb=TASK_BLUE, t=t18, r=R)
+        task_med_seg = "{tb}{t}{r}".format(tb=TASK_BLUE, t=t15, r=R)
+        task_compact_seg = "{tb}{t}{r}".format(tb=TASK_BLUE, t=t10, r=R)
 
     ckpt_seg = ""
     ckpt_compact_seg = ""
