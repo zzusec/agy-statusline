@@ -22,6 +22,49 @@ from urllib.parse import quote
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _MIN_SPLIT_GAP = 8
+_TRANSCRIPT_CACHE_VER = 2
+_MAX_PROJ_SCORE = 24.0
+
+_HOME_NORM = os.path.expanduser("~").replace("\\", "/").rstrip("/")
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
+_BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9._\u4e00-\u9fff-]{2,48}")
+
+_IGNORE_DIRS = frozenset({
+    "Library", "Desktop", "Downloads", "Documents", "Pictures", "Movies",
+    "Music", "Public", "Applications", "Virtual Machines.localized",
+    "Parallels", "OrbStack", "go", "bin", "tmp", "temp", "scratch",
+    "node_modules", "vendor", "AppData", "Contacts", "Favorites", "Links",
+    "Saved Games", "Searches", "Videos", "OneDrive", "Users", "Windows",
+    "Program Files", "Program Files (x86)", "ProgramData", "System",
+})
+
+_CONTAINER_DIRS = frozenset({
+    "projects", "project", "workspace", "workspaces", "code", "repos",
+    "repo", "src", "dev", "work", "github", "git",
+})
+
+_TOKEN_STOPWORDS = frozenset({
+    "git", "src", "bin", "doc", "docs", "app", "apps", "mac", "macos",
+    "web", "api", "cli", "test", "tests", "main", "dev", "tmp", "run",
+    "build", "dist", "node", "python", "rust", "swift", "http", "https",
+})
+
+_WRITE_TOOLS = frozenset({
+    "edit_file", "write_file", "replace_file_content", "multi_replace_file_content",
+})
+
+_SEG_CHARS = r"A-Za-z0-9._\u4e00-\u9fff-"
+_PATH_SCAN_RE = re.compile(
+    (
+        r"(?:" + re.escape(_HOME_NORM) + r"|~)/"
+        + r"([" + _SEG_CHARS + r"]+)(?:/([" + _SEG_CHARS + r"]+))?"
+        if _HOME_NORM
+        else r"~/([A-Za-z0-9._\u4e00-\u9fff-]+)(?:/([A-Za-z0-9._\u4e00-\u9fff-]+))?"
+    )
+    + r"|/Volumes/([^/\s\"'`]+)/([" + _SEG_CHARS + r"]+)(?:/([" + _SEG_CHARS + r"]+))?"
+    + r"|/mnt/([^/\s\"'`]+)/([" + _SEG_CHARS + r"]+)(?:/([" + _SEG_CHARS + r"]+))?"
+    + r"|(?:^|[\s\"'`=])([A-Za-z]:)/([" + _SEG_CHARS + r"]+)(?:/([" + _SEG_CHARS + r"]+))?"
+)
 
 _PCT_COLOR_STOPS = (
     (18.0, (136, 141, 152)),  # Matches muted DIM label gray
@@ -44,6 +87,219 @@ def visible_width(text):
         else:
             width += 1
     return width
+
+
+def truncate_visible(text, max_cols):
+    """Truncates plain text to max_cols terminal columns with an ellipsis."""
+    if max_cols <= 1 or visible_width(text) <= max_cols:
+        return text
+    limit = max_cols - 1
+    out = []
+    used = 0
+    for ch in text:
+        if unicodedata.combining(ch) or ord(ch) < 32:
+            continue
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if used + w > limit:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + "…"
+
+
+def _check_dir_git(path, dir_cache):
+    cached = dir_cache.get(path)
+    if cached is not None:
+        return cached
+    isdir = os.path.isdir(path)
+    hasgit = isdir and os.path.exists(os.path.join(path, ".git"))
+    res = (isdir, hasgit)
+    dir_cache[path] = res
+    return res
+
+
+def _resolve_root_pair(base_root, first, second, dir_cache):
+    if not first or first.startswith(".") or first in _IGNORE_DIRS:
+        return None
+    p1 = os.path.join(base_root, first)
+    isdir1, hasgit1 = _check_dir_git(p1, dir_cache)
+    if not isdir1:
+        return None
+    if (
+        not hasgit1
+        and first.lower() in _CONTAINER_DIRS
+        and second
+        and not second.startswith(".")
+        and second not in _IGNORE_DIRS
+    ):
+        p2 = os.path.join(p1, second)
+        isdir2, hasgit2 = _check_dir_git(p2, dir_cache)
+        if isdir2:
+            return second, hasgit2
+    return first, hasgit1
+
+
+def _extract_projects_from_text(text, dir_cache, allow_bare_tokens=False):
+    if not text:
+        return {}
+    norm = text.replace("\\\\", "/").replace("\\", "/")
+    found = {}
+    for m in _PATH_SCAN_RE.finditer(norm):
+        cand = None
+        if m.group(1):
+            cand = _resolve_root_pair(_HOME_NORM, m.group(1), m.group(2), dir_cache)
+        elif m.group(3):
+            vroot = os.path.join("/Volumes", m.group(3))
+            cand = _resolve_root_pair(vroot, m.group(4), m.group(5), dir_cache)
+        elif m.group(6):
+            mroot = os.path.join("/mnt", m.group(6))
+            cand = _resolve_root_pair(mroot, m.group(7), m.group(8), dir_cache)
+        elif m.group(9):
+            droot = m.group(9) + "/"
+            if not (_HOME_NORM and _HOME_NORM.lower().startswith(droot.lower())):
+                cand = _resolve_root_pair(droot, m.group(10), m.group(11), dir_cache)
+        if cand:
+            name, hasgit = cand
+            found[name] = found.get(name, False) or hasgit
+
+    if not found and allow_bare_tokens and _HOME_NORM:
+        for tm in _BARE_TOKEN_RE.finditer(text):
+            tok = tm.group(0)
+            if tok.startswith(".") or tok.lower() in _TOKEN_STOPWORDS or tok in _IGNORE_DIRS:
+                continue
+            p = os.path.join(_HOME_NORM, tok)
+            _, hasgit = _check_dir_git(p, dir_cache)
+            if hasgit:
+                try:
+                    if os.path.basename(os.path.realpath(p)) == tok:
+                        found[tok] = True
+                except Exception:
+                    found[tok] = True
+    return found
+
+
+def _project_from_dir(raw_dir, dir_cache):
+    """Resolves project name from a launch/workspace directory; ignores bare $HOME or temp/system roots."""
+    if not raw_dir or not isinstance(raw_dir, str):
+        return "", False
+    s = raw_dir.strip()
+    if s.startswith("file://"):
+        s = s[7:]
+    s = os.path.expanduser(s)
+    if not s:
+        return "", False
+    norm = os.path.abspath(s).replace("\\", "/").rstrip("/")
+    if not norm or re.fullmatch(r"[A-Za-z]:", norm):
+        return "", False
+
+    tmp_norm = os.path.abspath(tempfile.gettempdir()).replace("\\", "/").rstrip("/")
+    low = norm.lower()
+    if (
+        (_HOME_NORM and low == _HOME_NORM.lower())
+        or (tmp_norm and (low == tmp_norm.lower() or low.startswith(tmp_norm.lower() + "/")))
+        or low in ("/users", "/home", "/volumes", "/mnt", "/tmp", "/private/tmp", "/var")
+        or low.startswith(("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"))
+    ):
+        return "", False
+
+    if _HOME_NORM and low.startswith(_HOME_NORM.lower() + "/"):
+        rel = norm[len(_HOME_NORM) + 1 :].split("/")
+        if not rel or not rel[0] or rel[0].startswith(".") or rel[0] in _IGNORE_DIRS:
+            return "", False
+        stop_root = _HOME_NORM
+    elif norm.startswith("/Volumes/"):
+        parts = norm[len("/Volumes/") :].split("/")
+        if len(parts) < 2 or not parts[1] or parts[1].startswith(".") or parts[1] in _IGNORE_DIRS:
+            return "", False
+        stop_root = "/Volumes/" + parts[0]
+    elif norm.startswith("/mnt/"):
+        parts = norm[len("/mnt/") :].split("/")
+        if len(parts) < 2 or not parts[1] or parts[1].startswith(".") or parts[1] in _IGNORE_DIRS:
+            return "", False
+        stop_root = "/mnt/" + parts[0]
+    else:
+        m_drv = re.match(r"^([A-Za-z]:)/", norm)
+        stop_root = m_drv.group(1) if m_drv else ""
+
+    # Walk ancestors strictly below stop_root to find outermost .git repository (handles monorepos & worktrees)
+    cur = norm
+    outer_git = ""
+    while cur and cur.lower() != stop_root.lower():
+        parent = os.path.dirname(cur).replace("\\", "/").rstrip("/")
+        if parent == cur:
+            break
+        parts_cur = cur.split("/")
+        if "node_modules" not in parts_cur and "vendor" not in parts_cur:
+            _, hasgit = _check_dir_git(cur, dir_cache)
+            if hasgit:
+                outer_git = os.path.basename(cur)
+        if not stop_root and parent in ("", "/"):
+            break
+        cur = parent
+
+    if outer_git:
+        return outer_git, True
+
+    if stop_root and norm.lower().startswith(stop_root.lower() + "/"):
+        segs = norm[len(stop_root) + 1 :].split("/")
+        cand = _resolve_root_pair(stop_root, segs[0], segs[1] if len(segs) > 1 else None, dir_cache)
+        if cand:
+            return cand
+
+    base = os.path.basename(norm)
+    if base and not base.startswith(".") and base not in _IGNORE_DIRS:
+        return base, False
+    return "", False
+
+
+def resolve_project_label(data, t_stats, dir_cache):
+    """Determines the active project label for this agy session."""
+    toggle = (os.environ.get("AGY_STATUSLINE_PROJECT") or "").strip().lower()
+    if toggle in ("0", "off", "false", "no"):
+        return ""
+    manual = (os.environ.get("AGY_PROJECT") or "").strip()
+    if manual:
+        return manual
+
+    dir_candidates = []
+    ws = data.get("workspace")
+    if isinstance(ws, dict):
+        dir_candidates.extend((ws.get("project_dir"), ws.get("current_dir")))
+    elif isinstance(ws, str):
+        dir_candidates.append(ws)
+
+    ws_paths = data.get("workspace_paths") or data.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        dir_candidates.extend(p for p in ws_paths if isinstance(p, str))
+
+    dir_candidates.append(data.get("cwd"))
+    try:
+        dir_candidates.append(os.getcwd())
+    except Exception:
+        pass
+
+    cwd_proj = ""
+    for cand in dir_candidates:
+        name, _ = _project_from_dir(cand, dir_cache)
+        if name:
+            cwd_proj = name
+            break
+
+    scores = dict((t_stats or {}).get("proj_scores") or {})
+    last_proj = (t_stats or {}).get("last_proj") or ""
+    if cwd_proj and cwd_proj not in scores:
+        scores[cwd_proj] = 14.0
+        if not last_proj:
+            last_proj = cwd_proj
+
+    if not scores:
+        return cwd_proj
+
+    best_name, _ = max(
+        scores.items(),
+        key=lambda kv: (round(kv[1], 3), 1 if kv[0] == last_proj else 0),
+    )
+    return best_name
 
 
 def fmt_tok(n):
@@ -284,8 +540,8 @@ def save_cache(cache_file, cache):
         pass
 
 
-def scan_transcript_incremental(t_path, cache):
-    """Incrementally scans transcript.jsonl for checkpoints, peak context, and last turn."""
+def scan_transcript_incremental(t_path, cache, dir_cache=None):
+    """Incrementally scans transcript.jsonl for checkpoints, peak context, last turn, and active project."""
     if not t_path:
         return None
     t_path = os.path.expanduser(t_path)
@@ -299,10 +555,14 @@ def scan_transcript_incremental(t_path, cache):
     except Exception:
         return None
 
+    if dir_cache is None:
+        dir_cache = {}
+
     t_map = cache.setdefault("_transcripts", {})
     entry = t_map.get(t_path)
     if (
         isinstance(entry, dict)
+        and entry.get("ver") == _TRANSCRIPT_CACHE_VER
         and entry.get("ino") == f_ino
         and isinstance(entry.get("offset"), int)
         and 0 <= entry["offset"] <= f_size
@@ -312,12 +572,20 @@ def scan_transcript_incremental(t_path, cache):
         peak_ctx = int(entry.get("peak_ctx") or 0)
         tot_out = int(entry.get("tot_out") or 0)
         last_turn = entry.get("last_turn")
+        proj_scores = {
+            str(k): float(v)
+            for k, v in (entry.get("proj_scores") or {}).items()
+            if isinstance(k, str) and isinstance(v, (int, float))
+        }
+        last_proj = str(entry.get("last_proj") or "")
     else:
         offset = 0
         ckpts = 0
         peak_ctx = 0
         tot_out = 0
         last_turn = None
+        proj_scores = {}
+        last_proj = ""
 
     if offset < f_size:
         try:
@@ -336,35 +604,97 @@ def scan_transcript_incremental(t_path, cache):
                                 ckpts += 1
                         except Exception:
                             pass
-                    elif b'"input_tokens"' in bline and b'"PLANNER_RESPONSE"' in bline:
+                    elif b'"USER_INPUT"' in bline:
                         try:
                             obj = json.loads(bline.decode("utf-8", "ignore"))
                         except Exception:
                             continue
-                        if obj.get("type") == "PLANNER_RESPONSE" and isinstance(obj.get("input_tokens"), int):
-                            inp = int(obj.get("input_tokens") or 0)
-                            c_read = int(obj.get("cache_read_tokens") or 0)
-                            c_create = int(obj.get("cache_creation_tokens") or 0)
-                            out = int(obj.get("output_tokens") or 0)
-                            tot_out += out
-                            turn_total = inp + c_create + c_read + out
-                            if turn_total > peak_ctx:
-                                peak_ctx = turn_total
-                            last_turn = {
-                                "input_tokens": inp,
-                                "cache_read_input_tokens": c_read,
-                                "cache_creation_input_tokens": c_create,
-                                "output_tokens": out,
-                            }
-                if len(t_map) > 12 and t_path not in t_map:
+                        if obj.get("type") == "USER_INPUT":
+                            raw_cnt = obj.get("content")
+                            txt = (
+                                raw_cnt
+                                if isinstance(raw_cnt, str)
+                                else json.dumps(raw_cnt, ensure_ascii=False)
+                            )
+                            m_req = _USER_REQ_RE.search(txt)
+                            if m_req:
+                                txt = m_req.group(1)
+                            hits = _extract_projects_from_text(
+                                txt, dir_cache, allow_bare_tokens=True
+                            )
+                            if hits:
+                                for k in list(proj_scores.keys()):
+                                    proj_scores[k] *= 0.60
+                                for name, hasgit in hits.items():
+                                    w = 15.0 if hasgit else 10.0
+                                    proj_scores[name] = min(
+                                        _MAX_PROJ_SCORE, proj_scores.get(name, 0.0) + w
+                                    )
+                                    last_proj = name
+                                proj_scores = {
+                                    k: round(v, 3) for k, v in proj_scores.items() if v >= 0.5
+                                }
+                    elif b'"PLANNER_RESPONSE"' in bline and (
+                        b'"input_tokens"' in bline or b'"tool_calls"' in bline
+                    ):
+                        try:
+                            obj = json.loads(bline.decode("utf-8", "ignore"))
+                        except Exception:
+                            continue
+                        if obj.get("type") == "PLANNER_RESPONSE":
+                            if isinstance(obj.get("input_tokens"), int):
+                                inp = int(obj.get("input_tokens") or 0)
+                                c_read = int(obj.get("cache_read_tokens") or 0)
+                                c_create = int(obj.get("cache_creation_tokens") or 0)
+                                out = int(obj.get("output_tokens") or 0)
+                                tot_out += out
+                                turn_total = inp + c_create + c_read + out
+                                if turn_total > peak_ctx:
+                                    peak_ctx = turn_total
+                                last_turn = {
+                                    "input_tokens": inp,
+                                    "cache_read_input_tokens": c_read,
+                                    "cache_creation_input_tokens": c_create,
+                                    "output_tokens": out,
+                                }
+                            for tc in obj.get("tool_calls") or ():
+                                if not isinstance(tc, dict):
+                                    continue
+                                tname = tc.get("name") or ""
+                                args_s = json.dumps(tc.get("args") or tc, ensure_ascii=False)
+                                hits = _extract_projects_from_text(
+                                    args_s, dir_cache, allow_bare_tokens=False
+                                )
+                                if hits:
+                                    is_write = tname in _WRITE_TOOLS
+                                    for k in list(proj_scores.keys()):
+                                        proj_scores[k] *= 0.92
+                                    for name, hasgit in hits.items():
+                                        if is_write:
+                                            w = 12.0 if hasgit else 8.0
+                                        else:
+                                            w = 3.0 if hasgit else 1.5
+                                        proj_scores[name] = min(
+                                            _MAX_PROJ_SCORE, proj_scores.get(name, 0.0) + w
+                                        )
+                                        last_proj = name
+                                    proj_scores = {
+                                        k: round(v, 3)
+                                        for k, v in proj_scores.items()
+                                        if v >= 0.5
+                                    }
+                if len(t_map) > 16 and t_path not in t_map:
                     t_map.pop(next(iter(t_map)), None)
                 t_map[t_path] = {
+                    "ver": _TRANSCRIPT_CACHE_VER,
                     "ino": f_ino,
                     "offset": offset,
                     "ckpts": ckpts,
                     "peak_ctx": peak_ctx,
                     "tot_out": tot_out,
                     "last_turn": last_turn,
+                    "proj_scores": proj_scores,
+                    "last_proj": last_proj,
                 }
         except Exception:
             pass
@@ -374,6 +704,8 @@ def scan_transcript_incremental(t_path, cache):
         "peak_ctx": peak_ctx,
         "tot_out": tot_out,
         "last_turn": last_turn,
+        "proj_scores": proj_scores,
+        "last_proj": last_proj,
     }
 
 
@@ -407,11 +739,12 @@ def main():
         return
     data = json.loads(raw)
 
-    R = "\033[0m"
-    B = "\033[1m"
-    DIM = "\033[2m"
-    GREEN = "\033[32m"
-    YELLOW = "\033[33m"
+    no_color = bool(os.environ.get("NO_COLOR"))
+    R = "" if no_color else "\033[0m"
+    B = "" if no_color else "\033[1m"
+    DIM = "" if no_color else "\033[2m"
+    GREEN = "" if no_color else "\033[32m"
+    YELLOW = "" if no_color else "\033[33m"
 
     raw_cols = int(data.get("terminal_width") or 0)
     cols = raw_cols if raw_cols > 0 else 100
@@ -425,9 +758,11 @@ def main():
     conv_id = data.get("conversation_id") or data.get("session_id") or ""
     t_path = data.get("transcript_path") or ""
 
-    t_stats = scan_transcript_incremental(t_path, cache)
+    dir_cache = {}
+    t_stats = scan_transcript_incremental(t_path, cache, dir_cache=dir_cache)
     ckpts = int(t_stats["ckpts"]) if t_stats else 0
     peak_ctx = int(t_stats["peak_ctx"]) if t_stats else 0
+    proj_label = resolve_project_label(data, t_stats, dir_cache)
 
     server_limit, _ = resolve_server_compaction_limit(conv_id, t_path, cache)
 
@@ -485,6 +820,13 @@ def main():
 
     sep = "{dim} · {r}".format(dim=DIM, r=R)
 
+    proj_seg = ""
+    proj_compact_seg = ""
+    if proj_label:
+        proj_seg = "{y}{p}{r}".format(y=YELLOW, p=proj_label, r=R)
+        short_proj = truncate_visible(proj_label, 16)
+        proj_compact_seg = "{y}{p}{r}".format(y=YELLOW, p=short_proj, r=R)
+
     ckpt_seg = ""
     ckpt_compact_seg = ""
     if ckpts > 0:
@@ -536,7 +878,11 @@ def main():
     align = (os.environ.get("AGY_STATUSLINE_ALIGN") or "split").strip().lower()
 
     def build_sides():
-        left = sep.join(s for s in (ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg) if s)
+        left = sep.join(
+            s
+            for s in (proj_seg, ctx_seg, ckpt_seg, cache_seg, out_seg, cost_seg, warn_seg)
+            if s
+        )
         right = model_seg
         return left, right
 
@@ -548,8 +894,9 @@ def main():
 
     left_line, right_line = build_sides()
     if raw_cols > 0 and total_needed_width(left_line, right_line) > raw_cols:
-        # Gracefully compact/shed lower-priority segments so status line never wraps onto 2 rows
-        for step in range(10):
+        # Gracefully compact/shed lower-priority segments so status line never wraps onto 2 rows,
+        # while keeping project identity (proj_seg) anchored on screen even on narrow tiled panes.
+        for step in range(11):
             if step == 0 and cache_seg != cache_compact_seg:
                 cache_seg = cache_compact_seg
             elif step == 1 and ckpt_seg != ckpt_compact_seg:
@@ -560,16 +907,18 @@ def main():
                 model_seg = model_compact_seg
             elif step == 4 and out_seg:
                 out_seg = ""
-            elif step == 5 and model_seg:
+            elif step == 5 and proj_seg != proj_compact_seg:
+                proj_seg = proj_compact_seg
+            elif step == 6 and model_seg:
                 model_seg = ""
-            elif step == 6 and warn_seg and warn_seg != warn_compact_seg:
+            elif step == 7 and warn_seg and warn_seg != warn_compact_seg:
                 warn_seg = warn_compact_seg
-            elif step == 7 and cache_seg:
+            elif step == 8 and cache_seg:
                 cache_seg = ""
-            elif step == 8 and (warn_seg or ckpt_seg):
+            elif step == 9 and (warn_seg or ckpt_seg):
                 warn_seg = ""
                 ckpt_seg = ""
-            elif step == 9 and ctx_seg != ctx_compact_seg:
+            elif step == 10 and ctx_seg != ctx_compact_seg:
                 ctx_seg = ctx_compact_seg
             else:
                 continue
